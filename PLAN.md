@@ -3,7 +3,7 @@
 A web app hosted on GitHub Pages. You paste a YouTube link and it:
 
 1. **plays the audio only** in the browser, with lock-screen and media-key controls,
-2. **casts the audio** to Google Cast audio devices such as the **WiiM Ultra**, Google/Nest speakers and speaker groups, plus AirPlay from iPhone and Safari,
+2. **casts the audio** to Google Cast audio devices such as the **WiiM Ultra**, Google/Nest speakers and speaker groups. Browsers without Cast support, such as iPhone/Safari and Firefox, can still send it to the WiiM through the relay's "Play on device" feature (UPnP/DLNA), because the WiiM Ultra has **no AirPlay**,
 3. **saves the audio** as a file (`.m4a`, with optional `.mp3`) or into an offline library inside the app.
 
 ---
@@ -93,12 +93,13 @@ web/
       controller.ts      # one state machine: idle → loading → playing/paused, local vs remote
       local.ts           # <audio> element + Media Session API
       cast.ts            # Cast SDK wrapper (CastContext, RemotePlayer)
-      airplay.ts         # Safari WebKit playback-target picker
+      lan.ts             # "Play on device" via the relay (UPnP/DLNA renderers, e.g. WiiM) for non-Chrome browsers
+      airplay.ts         # Safari AirPlay picker: for other AirPlay speakers only (WiiM Ultra has no AirPlay)
     library/
       downloads.ts       # file download (Content-Disposition / File System Access API)
       offline.ts         # OPFS store + IndexedDB index for offline playback
       history.ts         # recent items (localStorage)
-    ui/                  # small components: input bar, now-playing card, cast/airplay buttons, library list
+    ui/                  # small components: input bar, now-playing card, cast / play-on-device buttons, library list
 ```
 
 ### 3.2 Link input
@@ -145,7 +146,13 @@ async function castCurrent(track) {
 - **Handoff:** when a session starts, pause local playback, load the media at the current position, and switch controls to `RemotePlayer`/`RemotePlayerController` (play/pause, seek, volume). When the session ends, resume locally at the remote position.
 - **Format:** default to **AAC in MP4 (itag 140, ~128 kbps)**, the most widely supported Cast audio format. Offer **Opus/WebM (itag 251, ~130–160 kbps VBR)** as a quality option once tested on the WiiM.
 - **Browser support:** the Cast SDK works only in **Chrome on desktop and Android**. On other browsers, hide the Cast button and show a hint.
-- **iPhone / Safari:** the WiiM Ultra also supports **AirPlay 2**. Add `x-webkit-airplay="allow"` to the `<audio>` element and a button that calls `audio.webkitShowPlaybackTargetPicker()`. That covers iOS users, who can't use the Cast SDK.
+- **iPhone / Safari / Firefox:** the Cast SDK isn't available, and the **WiiM Ultra does not support AirPlay**; WiiM says the hardware can't gain it by firmware update. Instead, the relay offers **"Play on device"**:
+  - The relay is on the same LAN as the WiiM, so it can discover **UPnP/DLNA media renderers** (SSDP), including the WiiM.
+  - It tells the chosen renderer to play the relay's own audio URL (`AVTransport SetAVTransportURI` + `Play`, with DIDL-Lite title, artist and art metadata).
+  - The web app only calls relay endpoints, so this works from **any browser**, and it also covers non-Cast DLNA renderers.
+  - Alternative for WiiM/LinkPlay devices: the device's local HTTP API (`/httpapi.asp?command=setPlayerCmd:play:<url>`, `getPlayerStatus`, seek and volume). It is simpler than UPnP but specific to the vendor. Verify both methods on the Ultra in M3.
+  - Trade-off: no automatic position handoff in v1. The relay starts the device at the browser's current position (UPnP `Seek`) and stops local playback.
+- **AirPlay (optional):** keep `x-webkit-airplay="allow"` on the `<audio>` element and an AirPlay button (`audio.webkitShowPlaybackTargetPicker()`) for users who own AirPlay speakers. The button is not a route to the WiiM Ultra; some other WiiM models (Mini, Pro, Pro Plus, Amp) do support AirPlay 2.
 - **Android alternative:** the Remote Playback API (`audio.remote.prompt()`) as a fallback when the SDK fails to load.
 
 ### 3.5 Saving audio
@@ -172,7 +179,7 @@ async function castCurrent(track) {
 
 **Stack:** a Node 22 + Hono (or Python FastAPI) HTTP service that wraps the **yt-dlp CLI**. The CLI is easy to update in place. Docker Compose services:
 
-- `relay`: the API plus `yt-dlp` and `ffmpeg`
+- `relay`: the API plus `yt-dlp` and `ffmpeg`. Use `network_mode: host` so SSDP multicast discovery of LAN devices works.
 - `pot-provider`: a yt-dlp PO-token provider, such as the BgUtils provider (`bgutil-ytdlp-pot-provider`) and its plugin
 - `tunnel`: `cloudflared` (Cloudflare Tunnel), or use Tailscale Funnel instead
 
@@ -184,6 +191,9 @@ async function castCurrent(track) {
 | `GET /a/:id.m4a?exp&sig[&dl=1]` | HMAC signature | Serves cached audio with full **HTTP Range** support (seeking on the browser and the Cast device), `Accept-Ranges`, correct `Content-Type`, `Access-Control-Allow-Origin: *` |
 | `GET /a/:id.webm?…` | HMAC | Opus variant |
 | `GET /a/:id.mp3?…` | HMAC | ffmpeg transcode with tags and cover, cached |
+| `GET /api/renderers` | Bearer key | LAN devices found by SSDP (UPnP `MediaRenderer:1`), e.g. the WiiM Ultra: `{ id, name, model, protocols }` |
+| `POST /api/renderers/:rid/play` | Bearer key | `{ videoId, format, startSeconds }` → relay sends the signed audio URL to the device (UPnP AVTransport or WiiM HTTP API) |
+| `POST /api/renderers/:rid/{pause,resume,stop,seek,volume}` | Bearer key | Remote control; `GET /api/renderers/:rid/status` for position and state (polled by the app) |
 
 ### 4.2 Behaviour
 - **v1: download, then serve.** `yt-dlp -f 140 -o cache/<id>.m4a <url>` and serve the file. A 4-minute track is about 4 MB and arrives in seconds; seeking and casting just work, and yt-dlp handles PO tokens, chunking and throttling.
@@ -213,7 +223,7 @@ Cloud hosting (VPS, Fly.io, Cloudflare Workers) is **not recommended**: datacent
 | **M0** | Repo scaffold: `web/` (Vite+TS), `relay/`, Pages workflow, lint and test | An empty app is live at `https://<user>.github.io/yt-audio/` |
 | **M1** | URL parser (with tests), oEmbed metadata, **embed fallback** source | Pasting any YouTube link form shows the title and art and plays via the embed |
 | **M2** | **Relay v1** (Docker: yt-dlp + ffmpeg + PO provider + tunnel), signed URLs, Range serving; web Relay source, `<audio>` player, Media Session | Audio-only playback with seeking and lock-screen controls on desktop and Android |
-| **M3** | **Cast** (Default Media Receiver, handoff, remote controls, speaker groups) and **AirPlay** button | Playback moves to the **WiiM Ultra** and back without losing position |
+| **M3** | **Cast** (Default Media Receiver, handoff, remote controls, speaker groups) and relay **"Play on device"** (UPnP/DLNA, WiiM HTTP API) | Playback moves to the **WiiM Ultra** and back without losing position (Cast); iPhone can start playback on the WiiM (Play on device) |
 | **M4** | **Save**: m4a download, mp3 transcode download, OPFS offline library | Files open in a normal player with correct tags; the library plays offline |
 | **M5** | PWA polish: install, share target, history and queue, settings test button, error messages | *Share → yt-audio* from the YouTube app on Android plays straight away |
 | **M6** (optional) | Invidious source, playlists, Opus default, live/HLS, growing-file streaming | Covered by the matrix below |
@@ -224,7 +234,8 @@ Cloud hosting (VPS, Fly.io, Cloudflare Workers) is **not recommended**: datacent
 | Chrome desktop (Win/Mac/Linux) | WiiM Ultra (Cast) | Plays, seek and volume sync, handoff back |
 | Chrome Android (installed PWA) | WiiM Ultra (Cast) | Same, plus notification controls |
 | Chrome | Nest/Google speaker group | Multi-room playback |
-| Safari iOS / macOS | WiiM Ultra (AirPlay) | Plays via the system picker |
+| Safari iOS / macOS | WiiM Ultra (Play on device via relay) | Device list shows the WiiM; playback, pause and stop work |
+| Any browser | Other DLNA renderer | Same as above |
 | Firefox | n/a | Cast button hidden; local play and save still work |
 
 Automated tests: Vitest for `url.ts`, the signature helper and the player state machine; a relay integration test against a Creative Commons test video (health → info → ranged GET returns `206`).
@@ -238,7 +249,8 @@ Automated tests: Vitest for `url.ts`, the signature helper and the player state 
 | YouTube changes break extraction | All extraction lives in yt-dlp on the relay; nightly self-update; `/health` shows the version; the web app shows a clear "relay needs update" message on extraction errors |
 | PO tokens / SABR-only formats | PO-token provider sidecar; yt-dlp picks working clients; relay stays on a residential IP |
 | Cast format not accepted by WiiM | Default to AAC/m4a; Opus only as an opt-in after testing |
-| Cast SDK is Chrome-only | AirPlay on Safari/iOS; Remote Playback API on Android; still plays locally everywhere |
+| Cast SDK is Chrome-only, and WiiM Ultra has no AirPlay | Relay-driven "Play on device" (UPnP/DLNA or WiiM HTTP API) from any browser; Remote Playback API on Android; still plays locally everywhere |
+| UPnP/WiiM API differences between firmware versions | Implement UPnP AVTransport first (standard), WiiM HTTP API as a fallback; a test button for each in Settings |
 | Relay abuse if the URL leaks | Bearer key for `/api`, HMAC-signed expiring media URLs, rate limit, origin-restricted CORS |
 | Mobile background playback | `<audio>` + Media Session (YouTube embeds pause in the background, one reason the embed is only a fallback) |
 
